@@ -3,11 +3,14 @@ import 'dart:convert';
 import 'dart:io';
 import 'dart:math';
 import 'dart:typed_data';
+import 'package:flutter/foundation.dart' show listEquals;
 import 'package:flutter/material.dart';
 import 'package:flutter_pcm_sound/flutter_pcm_sound.dart';
+import 'package:image_picker/image_picker.dart';
 import 'package:mqtt_client/mqtt_client.dart';
 import 'package:mqtt_client/mqtt_server_client.dart';
 import 'package:record/record.dart';
+import 'package:shared_preferences/shared_preferences.dart';
 import 'package:typed_data/typed_buffers.dart';
 
 const port = 45678;
@@ -26,10 +29,16 @@ void main() => runApp(MaterialApp(
     ));
 
 class Peer {
-  Peer(this.name);
-  String name;
+  String name = '';
+  Uint8List? photo;
   DateTime seen = DateTime.now();
   DateTime voice = DateTime(2000);
+}
+
+class Msg {
+  Msg(this.who, this.text, this.mine);
+  final String who, text;
+  final bool mine;
 }
 
 class Home extends StatefulWidget {
@@ -42,8 +51,12 @@ class _HomeState extends State<Home> {
   final mic = AudioRecorder();
   final nameBox = TextEditingController();
   final roomBox = TextEditingController();
+  final chatBox = TextEditingController();
   final id = (10000000 + Random().nextInt(89999999)).toString();
   final peers = <String, Peer>{};
+  final messages = <Msg>[];
+  final got = <String>{};
+  Uint8List? photo;
   RawDatagramSocket? socket;
   MqttServerClient? mqtt;
   List<InternetAddress> targets = [];
@@ -51,13 +64,52 @@ class _HomeState extends State<Home> {
   Timer? timer;
   bool online = false, joined = false, busy = false;
   bool held = false, talking = false;
+  int count = 0, ticks = 0;
   String error = '';
 
+  String get myName => nameBox.text.trim();
   String get topic => 'walkie-salbin/${roomBox.text.trim().toLowerCase()}';
 
+  @override
+  void initState() {
+    super.initState();
+    load();
+  }
+
+  Future<void> load() async {
+    final prefs = await SharedPreferences.getInstance();
+    nameBox.text = prefs.getString('name') ?? '';
+    roomBox.text = prefs.getString('room') ?? '';
+    final saved = prefs.getString('photo');
+    if (saved != null) photo = base64Decode(saved);
+    if (mounted) setState(() {});
+  }
+
+  Future<void> save() async {
+    final prefs = await SharedPreferences.getInstance();
+    await prefs.setString('name', myName);
+    await prefs.setString('room', roomBox.text.trim());
+    if (photo != null) await prefs.setString('photo', base64Encode(photo!));
+  }
+
+  Future<void> pickPhoto() async {
+    final file = await ImagePicker().pickImage(
+        source: ImageSource.gallery,
+        maxWidth: 128,
+        maxHeight: 128,
+        imageQuality: 60);
+    if (file == null) return;
+    final bytes = await file.readAsBytes();
+    if (bytes.length > 40000) {
+      setState(() => error = 'Pick a normal photo (JPG)');
+      return;
+    }
+    setState(() => photo = bytes);
+    await save();
+  }
+
   Future<void> join() async {
-    if (nameBox.text.trim().isEmpty ||
-        (online && roomBox.text.trim().length < 4)) {
+    if (myName.isEmpty || (online && roomBox.text.trim().length < 4)) {
       setState(() => error = 'Enter your name (online: room code, 4+ letters)');
       return;
     }
@@ -66,6 +118,7 @@ class _HomeState extends State<Home> {
       error = '';
     });
     try {
+      await save();
       if (!await mic.hasPermission()) throw 'Allow the microphone';
       await FlutterPcmSound.setup(sampleRate: rate, channelCount: 1);
       if (online) {
@@ -101,11 +154,13 @@ class _HomeState extends State<Home> {
         }.map(InternetAddress.new).toList();
       }
       timer = Timer.periodic(const Duration(seconds: 1), (_) {
-        send(0, utf8.encode(nameBox.text.trim()));
+        send(0, utf8.encode(myName));
+        if (ticks++ % 5 == 0 && photo != null) send(3, photo!);
         final now = DateTime.now();
         peers.removeWhere((_, p) => now.difference(p.seen).inSeconds > 6);
         if (mounted) setState(() {});
       });
+      ticks = 0;
       joined = true;
     } catch (e) {
       close();
@@ -114,7 +169,7 @@ class _HomeState extends State<Home> {
     if (mounted) setState(() => busy = false);
   }
 
-  // Packet: 1 byte type, 8 bytes sender id, then name or voice.
+  // Packet: 1 byte type, 8 bytes sender id, then data.
   void send(int type, List<int> data) {
     final packet = Uint8List.fromList([type, ...ascii.encode(id), ...data]);
     try {
@@ -128,26 +183,49 @@ class _HomeState extends State<Home> {
     } catch (_) {}
   }
 
+  void sendChat() {
+    final text = chatBox.text.trim();
+    if (text.isEmpty) return;
+    final data = utf8.encode('${count++}|$text');
+    // Offline packets can get lost, so send three times.
+    for (var i = 0; i < (online ? 1 : 3); i++) {
+      send(4, data);
+    }
+    setState(() => messages.add(Msg(myName, text, true)));
+    chatBox.clear();
+  }
+
   void receive(Uint8List d) {
     if (d.length < 9) return;
     final from = String.fromCharCodes(d.sublist(1, 9));
     if (from == id) return;
+    final type = d[0];
     final body = d.sublist(9);
-    if (d[0] == 0) {
-      final name = utf8.decode(body, allowMalformed: true);
-      final p = peers.putIfAbsent(from, () => Peer(name));
-      p.name = name;
-      p.seen = DateTime.now();
-    } else if (d[0] == 1) {
-      peers[from]?.voice = DateTime.now();
-      if (!talking) {
-        FlutterPcmSound.feed(
-            PcmArrayInt16(bytes: ByteData.sublistView(body)));
-      }
-    } else {
+    if (type == 2) {
       peers.remove(from);
+    } else {
+      final p = peers.putIfAbsent(from, Peer.new);
+      p.seen = DateTime.now();
+      if (type == 0) {
+        p.name = utf8.decode(body, allowMalformed: true);
+      } else if (type == 1) {
+        p.voice = DateTime.now();
+        if (!talking) {
+          FlutterPcmSound.feed(
+              PcmArrayInt16(bytes: ByteData.sublistView(body)));
+        }
+        return;
+      } else if (type == 3) {
+        if (!listEquals(p.photo, body)) p.photo = body;
+      } else if (type == 4) {
+        final raw = utf8.decode(body, allowMalformed: true);
+        final cut = raw.indexOf('|');
+        if (cut < 0 || !got.add('$from:${raw.substring(0, cut)}')) return;
+        messages.add(Msg(p.name.isEmpty ? 'Friend' : p.name,
+            raw.substring(cut + 1), false));
+      }
     }
-    if (d[0] != 1 && mounted) setState(() {});
+    if (mounted) setState(() {});
   }
 
   Future<void> press() async {
@@ -191,8 +269,11 @@ class _HomeState extends State<Home> {
     mqtt = null;
     targets = [];
     peers.clear();
+    messages.clear();
+    got.clear();
   }
 
+  // Also used by the edit button: back to the profile screen.
   Future<void> leave() async {
     await release();
     send(2, []);
@@ -215,29 +296,50 @@ class _HomeState extends State<Home> {
         border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
       );
 
+  Widget avatar(String name, Uint8List? image, double radius) => CircleAvatar(
+        radius: radius,
+        backgroundColor: Colors.blueGrey,
+        backgroundImage: image == null ? null : MemoryImage(image),
+        child: image != null
+            ? null
+            : Text(name.isEmpty ? '?' : name.characters.first.toUpperCase()),
+      );
+
   Widget setup() => ListView(padding: const EdgeInsets.all(24), children: [
-        const SizedBox(height: 40),
-        const Icon(Icons.settings_voice, size: 80, color: accent),
-        const SizedBox(height: 12),
         const Text('Walkie Talkie',
             textAlign: TextAlign.center,
             style: TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
-        const SizedBox(height: 32),
+        const SizedBox(height: 24),
+        Center(
+          child: GestureDetector(
+              onTap: pickPhoto, child: avatar(myName, photo, 52)),
+        ),
+        TextButton.icon(
+            onPressed: pickPhoto,
+            icon: const Icon(Icons.edit),
+            label: const Text('Change photo')),
+        const SizedBox(height: 12),
         SegmentedButton<bool>(
           segments: const [
-            ButtonSegment(value: false, label: Text('Offline'), icon: Icon(Icons.wifi_tethering)),
-            ButtonSegment(value: true, label: Text('Online'), icon: Icon(Icons.public)),
+            ButtonSegment(value: false, label: Text('Offline')),
+            ButtonSegment(value: true, label: Text('Online')),
           ],
           selected: {online},
           onSelectionChanged: (v) => setState(() => online = v.first),
         ),
         const SizedBox(height: 20),
-        TextField(controller: nameBox, maxLength: 16, decoration: box('Your name', Icons.person)),
+        TextField(
+            controller: nameBox,
+            maxLength: 16,
+            decoration: box('Your name', Icons.person)),
         if (online)
-          TextField(controller: roomBox, maxLength: 20, decoration: box('Room code', Icons.key)),
+          TextField(
+              controller: roomBox,
+              maxLength: 20,
+              decoration: box('Room code', Icons.key)),
         Text(
             online
-                ? 'Friends type the same room code. Public test server: do not share private things.'
+                ? 'Public test server: do not share private things.'
                 : 'Everyone joins the same hotspot.',
             textAlign: TextAlign.center),
         const SizedBox(height: 20),
@@ -247,31 +349,28 @@ class _HomeState extends State<Home> {
           child: Text(busy ? 'Joining…' : 'Join'),
         ),
         if (error.isNotEmpty)
-          Padding(padding: const EdgeInsets.all(12), child: Text(error, textAlign: TextAlign.center)),
+          Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(error, textAlign: TextAlign.center)),
       ]);
 
-  Widget person(String name, bool speaking) => Card(
+  Widget person(String name, Uint8List? image, bool speaking) => Card(
         color: card,
         child: ListTile(
-          leading: CircleAvatar(
-              backgroundColor: speaking ? accent : Colors.blueGrey,
-              child: Text(name.isEmpty ? '?' : name.characters.first.toUpperCase())),
+          leading: avatar(name, image, 22),
           title: Text(name),
-          trailing: speaking ? const Icon(Icons.graphic_eq, color: accent) : null,
+          trailing:
+              speaking ? const Icon(Icons.graphic_eq, color: accent) : null,
         ),
       );
 
-  Widget room() => Column(children: [
-        ListTile(
-          title: Text(online ? 'Room: ${roomBox.text.trim()}' : 'Offline room'),
-          subtitle: Text('${peers.length + 1} joined'),
-          trailing: IconButton(onPressed: leave, icon: const Icon(Icons.logout)),
-        ),
+  Widget talkTab() => Column(children: [
         Expanded(
-          child: ListView(padding: const EdgeInsets.symmetric(horizontal: 16), children: [
-            person('${nameBox.text.trim()} (you)', talking),
+          child: ListView(padding: const EdgeInsets.all(16), children: [
+            person('$myName (you)', photo, talking),
             for (final p in peers.values)
-              person(p.name, DateTime.now().difference(p.voice).inSeconds < 1),
+              person(p.name, p.photo,
+                  DateTime.now().difference(p.voice).inSeconds < 1),
           ]),
         ),
         Listener(
@@ -279,22 +378,80 @@ class _HomeState extends State<Home> {
           onPointerUp: (_) => release(),
           onPointerCancel: (_) => release(),
           child: Container(
-            width: 180,
-            height: 180,
-            margin: const EdgeInsets.all(24),
+            width: 150,
+            height: 150,
+            margin: const EdgeInsets.all(16),
             decoration: BoxDecoration(
               shape: BoxShape.circle,
               color: talking ? Colors.redAccent : accent,
               boxShadow: [
-                BoxShadow(color: talking ? Colors.redAccent : accent, blurRadius: 40)
+                BoxShadow(
+                    color: talking ? Colors.redAccent : accent, blurRadius: 30)
               ],
             ),
-            child: Icon(talking ? Icons.graphic_eq : Icons.mic, size: 80, color: Colors.black),
+            child: Icon(talking ? Icons.graphic_eq : Icons.mic,
+                size: 70, color: Colors.black),
           ),
         ),
         Text(talking ? 'Talking…' : 'Hold to talk'),
         const SizedBox(height: 16),
       ]);
+
+  Widget chatTab() => Column(children: [
+        Expanded(
+          child: ListView(
+              reverse: true,
+              padding: const EdgeInsets.all(12),
+              children: [
+                for (final m in messages.reversed)
+                  Align(
+                    alignment:
+                        m.mine ? Alignment.centerRight : Alignment.centerLeft,
+                    child: Container(
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      padding: const EdgeInsets.all(12),
+                      constraints: const BoxConstraints(maxWidth: 260),
+                      decoration: BoxDecoration(
+                          color: m.mine ? const Color(0xFF00684B) : card,
+                          borderRadius: BorderRadius.circular(16)),
+                      child: Text(m.mine ? m.text : '${m.who}\n${m.text}'),
+                    ),
+                  ),
+              ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: Row(children: [
+            Expanded(
+              child: TextField(
+                  controller: chatBox,
+                  maxLength: 200,
+                  onSubmitted: (_) => sendChat(),
+                  decoration: box('Message', Icons.chat)
+                      .copyWith(counterText: '')),
+            ),
+            IconButton.filled(
+                onPressed: sendChat, icon: const Icon(Icons.send)),
+          ]),
+        ),
+      ]);
+
+  Widget room() => DefaultTabController(
+        length: 2,
+        child: Column(children: [
+          ListTile(
+            title: Text(
+                online ? 'Room: ${roomBox.text.trim()}' : 'Offline room'),
+            subtitle: Text('${peers.length + 1} joined'),
+            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+              IconButton(onPressed: leave, icon: const Icon(Icons.edit)),
+              IconButton(onPressed: leave, icon: const Icon(Icons.logout)),
+            ]),
+          ),
+          const TabBar(tabs: [Tab(text: 'Talk'), Tab(text: 'Chat')]),
+          Expanded(child: TabBarView(children: [talkTab(), chatTab()])),
+        ]),
+      );
 
   @override
   Widget build(BuildContext context) =>
