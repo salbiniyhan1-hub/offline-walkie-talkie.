@@ -13,6 +13,9 @@ jobs:
       - name: Add permissions
         run: |
           sed -i 's|<application|<uses-permission android:name="android.permission.RECORD_AUDIO"/>\n    <uses-permission android:name="android.permission.INTERNET"/>\n    <application|' android/app/src/main/AndroidManifest.xml
+      - name: Fix sound plugin Android version
+        run: |
+          sed -i -E 's/(compileSdk(Version)?[ =]+)33/\136/' "${PUB_CACHE:-$HOME/.pub-cache}"/hosted/pub.dev/flutter_pcm_sound-*/android/build.gradle
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
