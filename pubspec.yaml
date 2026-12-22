@@ -1,7 +1,7 @@
 name: offline_walkie_talkie
-description: Push-to-talk over a phone hotspot or internet.
+description: Push-to-talk and chat over hotspot or internet.
 publish_to: none
-version: 0.2.0
+version: 0.3.0
 
 environment:
   sdk: ">=3.4.0 <4.0.0"
@@ -13,6 +13,8 @@ dependencies:
   flutter_pcm_sound: ^3.3.0
   mqtt_client: ^10.0.0
   typed_data: ^1.3.0
+  shared_preferences: ^2.3.0
+  image_picker: ^1.1.0
 
 flutter:
   uses-material-design: true
