@@ -12,21 +12,13 @@ import 'package:mqtt_client/mqtt_server_client.dart';
 import 'package:record/record.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:typed_data/typed_buffers.dart';
+import 'extras.dart';
 
 const port = 45678;
 const rate = 16000;
-const accent = Color(0xFF00E5A8);
 const card = Color(0xFF161D2B);
 
-void main() => runApp(MaterialApp(
-      debugShowCheckedModeBanner: false,
-      theme: ThemeData(
-        brightness: Brightness.dark,
-        colorSchemeSeed: accent,
-        scaffoldBackgroundColor: const Color(0xFF0B0F19),
-      ),
-      home: const Home(),
-    ));
+void main() => runApp(const ThemedApp(home: Home()));
 
 class Peer {
   String name = '';
@@ -232,6 +224,7 @@ class _HomeState extends State<Home> {
     if (held) return;
     held = true;
     setState(() => talking = true);
+    send(1, beep(900));
     final stream = await mic.startStream(const RecordConfig(
       encoder: AudioEncoder.pcm16bits,
       sampleRate: rate,
@@ -240,7 +233,8 @@ class _HomeState extends State<Home> {
       noiseSuppress: true,
       autoGain: true,
     ));
-    micSub = stream.listen((data) {
+    micSub = stream.listen((raw) {
+      final data = voiceFx.process(raw);
       for (var i = 0; i < data.length; i += 1024) {
         send(1, data.sublist(i, min(i + 1024, data.length)));
       }
@@ -250,7 +244,10 @@ class _HomeState extends State<Home> {
 
   Future<void> release() async {
     held = false;
-    if (micSub != null) await stop();
+    if (micSub != null) {
+      await stop();
+      send(1, beep(500));
+    }
   }
 
   Future<void> stop() async {
@@ -359,8 +356,10 @@ class _HomeState extends State<Home> {
         child: ListTile(
           leading: avatar(name, image, 22),
           title: Text(name),
-          trailing:
-              speaking ? const Icon(Icons.graphic_eq, color: accent) : null,
+          trailing: speaking
+              ? Icon(Icons.graphic_eq,
+                  color: Theme.of(context).colorScheme.primary)
+              : null,
         ),
       );
 
@@ -373,27 +372,16 @@ class _HomeState extends State<Home> {
                   DateTime.now().difference(p.voice).inSeconds < 1),
           ]),
         ),
-        Listener(
-          onPointerDown: (_) => press(),
-          onPointerUp: (_) => release(),
-          onPointerCancel: (_) => release(),
-          child: Container(
-            width: 150,
-            height: 150,
-            margin: const EdgeInsets.all(16),
-            decoration: BoxDecoration(
-              shape: BoxShape.circle,
-              color: talking ? Colors.redAccent : accent,
-              boxShadow: [
-                BoxShadow(
-                    color: talking ? Colors.redAccent : accent, blurRadius: 30)
-              ],
-            ),
-            child: Icon(talking ? Icons.graphic_eq : Icons.mic,
-                size: 70, color: Colors.black),
-          ),
-        ),
-        Text(talking ? 'Talking…' : 'Hold to talk'),
+        const FxPanel(),
+        MicButton(talking: talking, onDown: press, onUp: release),
+        Text(talking
+            ? 'You are talking'
+            : peers.values
+                    .where((p) =>
+                        DateTime.now().difference(p.voice).inSeconds < 1)
+                    .map((p) => '${p.name} is talking')
+                    .firstOrNull ??
+                'Nobody is talking'),
         const SizedBox(height: 16),
       ]);
 
