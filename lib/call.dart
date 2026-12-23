@@ -18,6 +18,7 @@ class _CallState extends State<CallPage> {
   MediaStream? local;
   StreamSubscription? sub;
   String note = 'Starting…';
+  bool video = false, muted = false, speaker = false;
 
   @override
   void initState() {
@@ -29,15 +30,41 @@ class _CallState extends State<CallPage> {
     if (mounted) setState(() => note = text);
   }
 
+  Future<bool?> ask() => showDialog<bool>(
+        context: context,
+        builder: (c) => SimpleDialog(title: const Text('Start a call'), children: [
+          SimpleDialogOption(
+              onPressed: () => Navigator.pop(c, false),
+              child: const Text('📞 Voice call')),
+          SimpleDialogOption(
+              onPressed: () => Navigator.pop(c, true),
+              child: const Text('📹 Video call')),
+        ]),
+      );
+
   Future<void> start() async {
     try {
       await mine.initialize();
       await theirs.initialize();
-      local = await navigator.mediaDevices.getUserMedia({
+      final old = (await ref.get()).data();
+      final answering = old != null &&
+          old['from'] != uid &&
+          old['answer'] == null &&
+          (DateTime.now().millisecondsSinceEpoch - old['at']).abs() < 90000;
+      if (!mounted) return;
+      final choice = answering ? old['video'] == true : await ask();
+      if (!mounted) return;
+      if (choice == null) return Navigator.pop(context);
+      video = speaker = choice;
+
+      final media = local = await navigator.mediaDevices.getUserMedia({
         'audio': true,
-        'video': {'facingMode': 'user', 'width': 640, 'height': 480},
+        'video': video
+            ? {'facingMode': 'user', 'width': 640, 'height': 480}
+            : false,
       });
-      mine.srcObject = local;
+      mine.srcObject = media;
+      await Helper.setSpeakerphoneOn(speaker);
       final c = pc = await createPeerConnection({
         'sdpSemantics': 'unified-plan',
         'iceServers': [
@@ -53,13 +80,12 @@ class _CallState extends State<CallPage> {
       };
       c.onTrack = (e) {
         if (e.streams.isNotEmpty) theirs.srcObject = e.streams.first;
-        say('');
+        say(video ? '' : 'Voice call connected');
       };
-      for (final track in local!.getTracks()) {
-        await c.addTrack(track, local!);
+      for (final track in media.getTracks()) {
+        await c.addTrack(track, media);
       }
 
-      // Save our side once the network addresses are collected.
       Future<String> ready(RTCSessionDescription d) async {
         await c.setLocalDescription(d);
         await gathered.future
@@ -67,12 +93,6 @@ class _CallState extends State<CallPage> {
         return (await c.getLocalDescription())!.sdp!;
       }
 
-      final now = DateTime.now().millisecondsSinceEpoch;
-      final old = (await ref.get()).data();
-      final answering = old != null &&
-          old['from'] != uid &&
-          old['answer'] == null &&
-          (now - old['at']).abs() < 90000;
       if (answering) {
         await c.setRemoteDescription(
             RTCSessionDescription(old['offer'], 'offer'));
@@ -80,8 +100,13 @@ class _CallState extends State<CallPage> {
         say('Connecting…');
       } else {
         final offer = await ready(await c.createOffer());
-        await ref.set({'from': uid, 'offer': offer, 'at': now});
-        say('Calling… your friend must tap the video button');
+        await ref.set({
+          'from': uid,
+          'offer': offer,
+          'video': video,
+          'at': DateTime.now().millisecondsSinceEpoch,
+        });
+        say('Calling… friend must tap the camera button');
       }
       if (!mounted) return;
       var answered = answering;
@@ -112,34 +137,48 @@ class _CallState extends State<CallPage> {
     super.dispose();
   }
 
+  Widget button(IconData icon, VoidCallback tap, [Color? color]) => Padding(
+        padding: const EdgeInsets.all(8),
+        child: IconButton.filled(
+            iconSize: 30, color: color, onPressed: tap, icon: Icon(icon)),
+      );
+
   @override
   Widget build(BuildContext context) => Scaffold(
         body: SafeArea(
           child: Stack(children: [
-            RTCVideoView(theirs,
-                objectFit:
-                    RTCVideoViewObjectFit.RTCVideoViewObjectFitCover),
-            Positioned(
-                right: 12,
-                top: 12,
-                width: 110,
-                height: 150,
-                child: RTCVideoView(mine, mirror: true)),
+            if (video) ...[
+              RTCVideoView(theirs,
+                  objectFit:
+                      RTCVideoViewObjectFit.RTCVideoViewObjectFitCover),
+              Positioned(
+                  right: 12,
+                  top: 12,
+                  width: 110,
+                  height: 150,
+                  child: RTCVideoView(mine, mirror: true)),
+            ] else
+              const Align(
+                  alignment: Alignment(0, -0.4),
+                  child: Icon(Icons.account_circle, size: 140)),
             Center(child: Text(note)),
             Align(
               alignment: Alignment.bottomCenter,
               child: Row(mainAxisAlignment: MainAxisAlignment.center, children: [
-                IconButton.filled(
-                    onPressed: () {
-                      final video = local?.getVideoTracks();
-                      if (video != null) Helper.switchCamera(video.first);
-                    },
-                    icon: const Icon(Icons.cameraswitch)),
-                const SizedBox(width: 32),
-                IconButton.filled(
-                    color: Colors.red,
-                    onPressed: () => Navigator.pop(context),
-                    icon: const Icon(Icons.call_end)),
+                button(muted ? Icons.mic_off : Icons.mic, () {
+                  setState(() => muted = !muted);
+                  local?.getAudioTracks().forEach((t) => t.enabled = !muted);
+                }),
+                button(speaker ? Icons.volume_up : Icons.hearing, () {
+                  setState(() => speaker = !speaker);
+                  Helper.setSpeakerphoneOn(speaker);
+                }),
+                if (video)
+                  button(Icons.cameraswitch, () {
+                    final tracks = local?.getVideoTracks();
+                    if (tracks != null) Helper.switchCamera(tracks.first);
+                  }),
+                button(Icons.call_end, () => Navigator.pop(context), Colors.red),
               ]),
             ),
           ]),
