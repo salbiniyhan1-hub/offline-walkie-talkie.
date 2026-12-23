@@ -49,14 +49,16 @@ class _HomeState extends State<Home> {
   final peers = <String, Peer>{};
   final messages = <Msg>[];
   final got = <String>{};
+  final waiting = <int>[];
   Uint8List? photo;
   RawDatagramSocket? socket;
   MqttServerClient? mqtt;
   List<InternetAddress> targets = [];
   StreamSubscription<Uint8List>? micSub;
   Timer? timer;
+  Timer? quiet;
   bool online = false, joined = false, busy = false;
-  bool held = false, talking = false;
+  bool held = false, talking = false, flowing = false;
   int count = 0, ticks = 0;
   String error = '';
 
@@ -188,6 +190,27 @@ class _HomeState extends State<Home> {
     chatBox.clear();
   }
 
+  void flushAudio() {
+    if (waiting.isEmpty) return;
+    final bytes = Uint8List.fromList(waiting);
+    waiting.clear();
+    FlutterPcmSound.feed(PcmArrayInt16(bytes: ByteData.sublistView(bytes)));
+  }
+
+  // Hold about 0.3 s of voice first, so small delays don't break it.
+  void play(Uint8List body) {
+    waiting.addAll(body);
+    if (flowing || waiting.length >= 9600) {
+      flowing = true;
+      flushAudio();
+    }
+    quiet?.cancel();
+    quiet = Timer(const Duration(milliseconds: 400), () {
+      flushAudio();
+      flowing = false;
+    });
+  }
+
   void receive(Uint8List d) {
     if (d.length < 9) return;
     final from = String.fromCharCodes(d.sublist(1, 9));
@@ -203,10 +226,7 @@ class _HomeState extends State<Home> {
         p.name = utf8.decode(body, allowMalformed: true);
       } else if (type == 1) {
         p.voice = DateTime.now();
-        if (!talking) {
-          FlutterPcmSound.feed(
-              PcmArrayInt16(bytes: ByteData.sublistView(body)));
-        }
+        if (!talking) play(body);
         return;
       } else if (type == 3) {
         if (!listEquals(p.photo, body)) p.photo = body;
@@ -258,14 +278,17 @@ class _HomeState extends State<Home> {
     if (mounted) setState(() => talking = false);
   }
 
-   void close() {
+  void close() {
     timer?.cancel();
+    quiet?.cancel();
     socket?.close();
     mqtt?.autoReconnect = false;
     mqtt?.disconnect();
     socket = null;
     mqtt = null;
     targets = [];
+    waiting.clear();
+    flowing = false;
     peers.clear();
     messages.clear();
     got.clear();
