@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "861195077768",
+    "project_id": "walkie-talkie-56573",
+    "storage_bucket": "walkie-talkie-56573.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:861195077768:android:755c3a92cd1362f032f73d",
+        "android_client_info": {
+          "package_name": "com.example.offline_walkie_talkie"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyAdwKtqSPdccM6-1qpxBv2Zj7syTMmwH6Q"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
