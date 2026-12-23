@@ -16,6 +16,11 @@ jobs:
       - name: Fix sound plugin Android version
         run: |
           sed -i -E 's/(compileSdk(Version)?[ =]+)33/\136/' "${PUB_CACHE:-$HOME/.pub-cache}"/hosted/pub.dev/flutter_pcm_sound-*/android/build.gradle
+      - name: Add Firebase
+        run: |
+          cp google-services.json android/app/
+          sed -i 's|^plugins {|plugins {\n    id("com.google.gms.google-services") version "4.6.0" apply false|' android/settings.gradle.kts
+          sed -i '/id("com.android.application")/a\    id("com.google.gms.google-services")' android/app/build.gradle.kts
       - run: flutter build apk --release
       - uses: actions/upload-artifact@v4
         with:
