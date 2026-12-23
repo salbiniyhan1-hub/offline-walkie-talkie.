@@ -258,7 +258,7 @@ class _HomeState extends State<Home> {
     if (mounted) setState(() => talking = false);
   }
 
-  void close() {
+   void close() {
     timer?.cancel();
     socket?.close();
     mqtt?.autoReconnect = false;
@@ -267,3 +267,182 @@ class _HomeState extends State<Home> {
     mqtt = null;
     targets = [];
     peers.clear();
+    messages.clear();
+    got.clear();
+  }
+
+  // Also used by the edit button: back to the profile screen.
+  Future<void> leave() async {
+    await release();
+    send(2, []);
+    close();
+    setState(() => joined = false);
+  }
+
+  @override
+  void dispose() {
+    close();
+    mic.dispose();
+    super.dispose();
+  }
+
+  InputDecoration box(String label, IconData icon) => InputDecoration(
+        labelText: label,
+        prefixIcon: Icon(icon),
+        filled: true,
+        fillColor: card,
+        border: OutlineInputBorder(borderRadius: BorderRadius.circular(16)),
+      );
+
+  Widget avatar(String name, Uint8List? image, double radius) => CircleAvatar(
+        radius: radius,
+        backgroundColor: Colors.blueGrey,
+        backgroundImage: image == null ? null : MemoryImage(image),
+        child: image != null
+            ? null
+            : Text(name.isEmpty ? '?' : name.characters.first.toUpperCase()),
+      );
+
+  Widget setup() => ListView(padding: const EdgeInsets.all(24), children: [
+        const Text('Walkie Talkie',
+            textAlign: TextAlign.center,
+            style: TextStyle(fontSize: 32, fontWeight: FontWeight.bold)),
+        const SizedBox(height: 24),
+        Center(
+          child: GestureDetector(
+              onTap: pickPhoto, child: avatar(myName, photo, 52)),
+        ),
+        TextButton.icon(
+            onPressed: pickPhoto,
+            icon: const Icon(Icons.edit),
+            label: const Text('Change photo')),
+        const SizedBox(height: 12),
+        SegmentedButton<bool>(
+          segments: const [
+            ButtonSegment(value: false, label: Text('Offline')),
+            ButtonSegment(value: true, label: Text('Online')),
+          ],
+          selected: {online},
+          onSelectionChanged: (v) => setState(() => online = v.first),
+        ),
+        const SizedBox(height: 20),
+        TextField(
+            controller: nameBox,
+            maxLength: 16,
+            decoration: box('Your name', Icons.person)),
+        if (online)
+          TextField(
+              controller: roomBox,
+              maxLength: 20,
+              decoration: box('Room code', Icons.key)),
+        Text(
+            online
+                ? 'Public test server: do not share private things.'
+                : 'Everyone joins the same hotspot.',
+            textAlign: TextAlign.center),
+        const SizedBox(height: 20),
+        FilledButton(
+          onPressed: busy ? null : join,
+          style: FilledButton.styleFrom(padding: const EdgeInsets.all(18)),
+          child: Text(busy ? 'Joining…' : 'Join'),
+        ),
+        if (error.isNotEmpty)
+          Padding(
+              padding: const EdgeInsets.all(12),
+              child: Text(error, textAlign: TextAlign.center)),
+      ]);
+
+  Widget person(String name, Uint8List? image, bool speaking) => Card(
+        color: card,
+        child: ListTile(
+          leading: avatar(name, image, 22),
+          title: Text(name),
+          trailing: speaking
+              ? Icon(Icons.graphic_eq,
+                  color: Theme.of(context).colorScheme.primary)
+              : null,
+        ),
+      );
+
+  Widget talkTab() => Column(children: [
+        Expanded(
+          child: ListView(padding: const EdgeInsets.all(16), children: [
+            person('$myName (you)', photo, talking),
+            for (final p in peers.values)
+              person(p.name, p.photo,
+                  DateTime.now().difference(p.voice).inSeconds < 1),
+          ]),
+        ),
+        const FxPanel(),
+        MicButton(talking: talking, onDown: press, onUp: release),
+        Text(talking
+            ? 'You are talking'
+            : peers.values
+                    .where((p) =>
+                        DateTime.now().difference(p.voice).inSeconds < 1)
+                    .map((p) => '${p.name} is talking')
+                    .firstOrNull ??
+                'Nobody is talking'),
+        const SizedBox(height: 16),
+      ]);
+
+  Widget chatTab() => Column(children: [
+        Expanded(
+          child: ListView(
+              reverse: true,
+              padding: const EdgeInsets.all(12),
+              children: [
+                for (final m in messages.reversed)
+                  Align(
+                    alignment:
+                        m.mine ? Alignment.centerRight : Alignment.centerLeft,
+                    child: Container(
+                      margin: const EdgeInsets.symmetric(vertical: 4),
+                      padding: const EdgeInsets.all(12),
+                      constraints: const BoxConstraints(maxWidth: 260),
+                      decoration: BoxDecoration(
+                          color: m.mine ? const Color(0xFF00684B) : card,
+                          borderRadius: BorderRadius.circular(16)),
+                      child: Text(m.mine ? m.text : '${m.who}\n${m.text}'),
+                    ),
+                  ),
+              ]),
+        ),
+        Padding(
+          padding: const EdgeInsets.all(8),
+          child: Row(children: [
+            Expanded(
+              child: TextField(
+                  controller: chatBox,
+                  maxLength: 200,
+                  onSubmitted: (_) => sendChat(),
+                  decoration: box('Message', Icons.chat)
+                      .copyWith(counterText: '')),
+            ),
+            IconButton.filled(
+                onPressed: sendChat, icon: const Icon(Icons.send)),
+          ]),
+        ),
+      ]);
+
+  Widget room() => DefaultTabController(
+        length: 2,
+        child: Column(children: [
+          ListTile(
+            title: Text(
+                online ? 'Room: ${roomBox.text.trim()}' : 'Offline room'),
+            subtitle: Text('${peers.length + 1} joined'),
+            trailing: Row(mainAxisSize: MainAxisSize.min, children: [
+              IconButton(onPressed: leave, icon: const Icon(Icons.edit)),
+              IconButton(onPressed: leave, icon: const Icon(Icons.logout)),
+            ]),
+          ),
+          const TabBar(tabs: [Tab(text: 'Talk'), Tab(text: 'Chat')]),
+          Expanded(child: TabBarView(children: [talkTab(), chatTab()])),
+        ]),
+      );
+
+  @override
+  Widget build(BuildContext context) =>
+      Scaffold(body: SafeArea(child: joined ? room() : setup()));
+}
